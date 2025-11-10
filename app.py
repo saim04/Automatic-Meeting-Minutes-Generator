@@ -2,8 +2,10 @@ import os
 import re
 import uuid
 import subprocess
+import threading
 import aiofiles
 import aiohttp
+from datetime import datetime
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -18,6 +20,14 @@ from nltk.corpus import stopwords, wordnet
 from nltk.stem import WordNetLemmatizer
 from sklearn.feature_extraction.text import TfidfVectorizer
 import numpy as np
+
+# TextRank summarizer
+from sumy.summarizers.text_rank import TextRankSummarizer
+from sumy.parsers.plaintext import PlaintextParser
+from sumy.nlp.tokenizers import Tokenizer
+
+# ROUGE evaluation
+from rouge_score import rouge_scorer
 
 # Optional libraries
 try:
@@ -60,7 +70,11 @@ app.add_middleware(
 class VideoURLRequest(BaseModel):
     video_url: str
 
-# File utilities
+# Thread lock for file writing
+file_lock = threading.Lock()
+
+# ==================== File Utilities ====================
+
 async def download_video(url: str, filename: str):
     async with aiohttp.ClientSession() as session:
         async with session.get(url) as resp:
@@ -83,7 +97,8 @@ def audio_to_transcript(audio_file: str) -> str:
     result = model.transcribe(audio_file)
     return result.get("text", "")
 
-# Text preprocessing
+# ==================== Text Preprocessing ====================
+
 lemmatizer = WordNetLemmatizer()
 STOPWORDS = set(stopwords.words("english"))
 FILLER_WORDS = set(["like", "so", "okay", "right", "um", "uh", "you know", "actually", "basically"]) 
@@ -139,7 +154,9 @@ def preprocess_text(text: str):
     cleaned = [preprocess_sentence(s) for s in sentences]
     return sentences, cleaned
 
-# Extractive summarization (TF-IDF)
+# ==================== Summarization Methods ====================
+
+# TF-IDF based extractive summary
 def extractive_summary(text: str, num_sentences: int = 6) -> str:
     sentences, cleaned = preprocess_text(text)
     if len(sentences) <= num_sentences:
@@ -165,7 +182,181 @@ def extractive_summary(text: str, num_sentences: int = 6) -> str:
     except Exception:
         return " ".join(sentences[:num_sentences])
 
-# Keywords extraction
+# TextRank based extractive summary
+def textrank_summary(text: str, num_sentences: int = 6) -> str:
+    try:
+        text = clean_numbers_and_whitespace(text)
+        text = remove_fillers(text)
+        
+        parser = PlaintextParser.from_string(text, Tokenizer("english"))
+        summarizer = TextRankSummarizer()
+        summary = summarizer(parser.document, num_sentences)
+        
+        summary_text = " ".join([str(sentence) for sentence in summary])
+        return summary_text if summary_text.strip() else text[:500]
+    except Exception as e:
+        print(f"TextRank error: {e}")
+        # Fallback to first few sentences
+        sentences = sent_tokenize(text)
+        return " ".join(sentences[:num_sentences])
+
+# ==================== ROUGE Evaluation ====================
+
+def evaluate_rouge(reference_text, summary_text):
+    """Calculate ROUGE scores"""
+    try:
+        scorer = rouge_scorer.RougeScorer(['rouge1', 'rouge2', 'rougeL'], use_stemmer=True)
+        scores = scorer.score(reference_text, summary_text)
+        return {k: round(v.fmeasure, 4) for k, v in scores.items()}
+    except Exception as e:
+        print(f"ROUGE evaluation error: {e}")
+        return {'rouge1': 0.0, 'rouge2': 0.0, 'rougeL': 0.0}
+
+def save_evaluation_md(transcript_id, rouge_scores, transcript_length):
+    """Save evaluation results to markdown file with unique timestamp"""
+    try:
+        # Create evaluations directory if not exists
+        os.makedirs("evaluations", exist_ok=True)
+        
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        md_file = f"evaluations/eval_{timestamp}_{transcript_id[:8]}.md"
+        
+        # Calculate winner and differences
+        tfidf_scores = rouge_scores.get("TF-IDF", {})
+        textrank_scores = rouge_scores.get("TextRank", {})
+        
+        rouge1_diff = abs(tfidf_scores.get('rouge1', 0) - textrank_scores.get('rouge1', 0))
+        rouge2_diff = abs(tfidf_scores.get('rouge2', 0) - textrank_scores.get('rouge2', 0))
+        rougeL_diff = abs(tfidf_scores.get('rougeL', 0) - textrank_scores.get('rougeL', 0))
+        
+        # Determine winner based on ROUGE-L (most important)
+        if tfidf_scores.get('rougeL', 0) > textrank_scores.get('rougeL', 0):
+            winner = "TF-IDF"
+            winner_icon = "🏆"
+        elif textrank_scores.get('rougeL', 0) > tfidf_scores.get('rougeL', 0):
+            winner = "TextRank"
+            winner_icon = "🏆"
+        else:
+            winner = "Tie"
+            winner_icon = "🤝"
+        
+        # Performance interpretation
+        avg_score = (tfidf_scores.get('rougeL', 0) + textrank_scores.get('rougeL', 0)) / 2
+        if avg_score >= 0.7:
+            performance = "Excellent"
+            perf_icon = "✅"
+        elif avg_score >= 0.5:
+            performance = "Good"
+            perf_icon = "👍"
+        elif avg_score >= 0.3:
+            performance = "Moderate"
+            perf_icon = "⚠️"
+        else:
+            performance = "Poor"
+            perf_icon = "❌"
+        
+        with file_lock:
+            with open(md_file, "w", encoding="utf-8") as f:
+                f.write(f"# 📊 Evaluation Report\n\n")
+                f.write(f"**Transcript ID:** `{transcript_id}`\n\n")
+                f.write(f"**Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+                f.write(f"**Transcript Length:** {transcript_length} characters (~{transcript_length // 5} words)\n\n")
+                f.write("---\n\n")
+                
+                # Summary box
+                f.write(f"## 🎯 Summary\n\n")
+                f.write(f"- **Winner:** {winner_icon} **{winner}** (based on ROUGE-L)\n")
+                f.write(f"- **Overall Performance:** {perf_icon} **{performance}**\n")
+                f.write(f"- **Score Difference:** {rougeL_diff:.4f} (ROUGE-L)\n\n")
+                f.write("---\n\n")
+                
+                # Scores table
+                f.write("## 📈 ROUGE Scores Comparison\n\n")
+                f.write("| Method | ROUGE-1 | ROUGE-2 | ROUGE-L |\n")
+                f.write("|--------|---------|---------|----------|\n")
+                
+                for method, scores in rouge_scores.items():
+                    icon = "🏆" if method == winner and winner != "Tie" else "  "
+                    f.write(f"| {icon} {method} | {scores['rouge1']:.4f} | {scores['rouge2']:.4f} | {scores['rougeL']:.4f} |\n")
+                
+                f.write(f"\n**Score Differences:**\n")
+                f.write(f"- ROUGE-1 diff: {rouge1_diff:.4f}\n")
+                f.write(f"- ROUGE-2 diff: {rouge2_diff:.4f}\n")
+                f.write(f"- ROUGE-L diff: {rougeL_diff:.4f}\n\n")
+                
+                f.write("---\n\n")
+                
+                # Detailed analysis
+                f.write("## 🔍 Detailed Analysis\n\n")
+                f.write("### TF-IDF Method\n")
+                f.write(f"- **ROUGE-L Score:** {tfidf_scores.get('rougeL', 0):.4f}\n")
+                if tfidf_scores.get('rougeL', 0) >= 0.7:
+                    f.write("- **Assessment:** Strong content preservation with good sentence selection\n")
+                elif tfidf_scores.get('rougeL', 0) >= 0.5:
+                    f.write("- **Assessment:** Moderate content coverage, captures key points\n")
+                else:
+                    f.write("- **Assessment:** May be missing important content\n")
+                f.write("- **Strength:** Uses statistical importance (TF-IDF) for sentence ranking\n\n")
+                
+                f.write("### TextRank Method\n")
+                f.write(f"- **ROUGE-L Score:** {textrank_scores.get('rougeL', 0):.4f}\n")
+                if textrank_scores.get('rougeL', 0) >= 0.7:
+                    f.write("- **Assessment:** Strong content preservation with good sentence selection\n")
+                elif textrank_scores.get('rougeL', 0) >= 0.5:
+                    f.write("- **Assessment:** Moderate content coverage, captures key points\n")
+                else:
+                    f.write("- **Assessment:** May be missing important content\n")
+                f.write("- **Strength:** Uses graph-based ranking, considers sentence relationships\n\n")
+                
+                f.write("---\n\n")
+                
+                # Metrics explanation
+                f.write("## 📚 Metrics Explanation\n\n")
+                f.write("- **ROUGE-1:** Measures unigram (single word) overlap between summary and original\n")
+                f.write("- **ROUGE-2:** Measures bigram (two consecutive words) overlap\n")
+                f.write("- **ROUGE-L:** Measures longest common subsequence - **most important metric**\n\n")
+                f.write("### Score Interpretation:\n")
+                f.write("- **0.7 - 1.0:** Excellent summary quality ✅\n")
+                f.write("- **0.5 - 0.7:** Good summary quality 👍\n")
+                f.write("- **0.3 - 0.5:** Moderate summary quality ⚠️\n")
+                f.write("- **0.0 - 0.3:** Poor summary quality ❌\n\n")
+                f.write("---\n\n")
+                f.write("*Note: Higher ROUGE scores indicate better overlap with the original transcript, but doesn't guarantee readability or coherence.*\n")
+        
+        print(f"Evaluation saved: {md_file}")
+        return md_file
+    except Exception as e:
+        print(f"Error saving evaluation: {e}")
+        return None
+
+# ==================== Background Evaluation ====================
+
+def background_evaluation(transcript, tfidf_summary, transcript_id):
+    """Run evaluation in background thread"""
+    try:
+        print(f"Starting background evaluation for {transcript_id[:8]}...")
+        
+        # Generate TextRank summary
+        textrank_summary_text = textrank_summary(transcript, num_sentences=6)
+        
+        # Calculate ROUGE scores for both methods
+        rouge_scores = {
+            "TF-IDF": evaluate_rouge(transcript, tfidf_summary),
+            "TextRank": evaluate_rouge(transcript, textrank_summary_text)
+        }
+        
+        # Save to markdown file
+        save_evaluation_md(transcript_id, rouge_scores, len(transcript))
+        
+        print(f"Background evaluation completed for {transcript_id[:8]}")
+        print(f"TF-IDF ROUGE-L: {rouge_scores['TF-IDF']['rougeL']:.4f}")
+        print(f"TextRank ROUGE-L: {rouge_scores['TextRank']['rougeL']:.4f}")
+        
+    except Exception as e:
+        print(f"Background evaluation failed for {transcript_id[:8]}: {e}")
+
+# ==================== Keywords & Sentiment ====================
+
 def extract_keywords(text: str, top_k: int = 8):
     text = clean_numbers_and_whitespace(text)
     text = remove_fillers(text)
@@ -197,7 +388,6 @@ def extract_keywords(text: str, top_k: int = 8):
         top = sorted(freq.items(), key=lambda x: x[1], reverse=True)[:top_k]
         return [t[0] for t in top]
 
-# Sentiment
 def get_sentiment(text: str):
     if VADER_AVAILABLE:
         try:
@@ -215,24 +405,39 @@ def detect_tasks(sentences):
             tasks.append(s)
     return dedupe_sentences(tasks)
 
-# Generate MoM
+# ==================== MoM Generation with Background Evaluation ====================
+
 def generate_mom_from_transcript(transcript: str):
+    """Generate MoM and trigger background evaluation"""
     if not transcript or not transcript.strip():
         return {"agenda": [], "discussion": "", "conclusion": ""}
 
     transcript = clean_numbers_and_whitespace(transcript)
     transcript = remove_fillers(transcript)
 
+    # Generate keywords
     keywords = extract_keywords(transcript, top_k=6)
+    
+    # Generate TF-IDF summary (shown to user)
     discussion = extractive_summary(transcript, num_sentences=6)
 
+    # Get all sentences for conclusion
     all_sentences = sent_tokenize(transcript)
     all_sentences = split_long_sentences(all_sentences, max_words=28)
     all_sentences = dedupe_sentences(all_sentences)
 
+    # Detect tasks and create conclusion
     task_sents = detect_tasks(all_sentences)
-    conclusion = " ".join(task_sents) if task_sents else " ".join(all_sentences[-3:] if len(all_sentences) >=3 else all_sentences)
+    conclusion = " ".join(task_sents) if task_sents else " ".join(all_sentences[-3:] if len(all_sentences) >= 3 else all_sentences)
     sentiment = get_sentiment(conclusion)
+
+    # Start background evaluation (TextRank + ROUGE comparison)
+    transcript_id = str(uuid.uuid4())
+    threading.Thread(
+        target=background_evaluation,
+        args=(transcript, discussion, transcript_id),
+        daemon=True
+    ).start()
 
     return {
         "agenda": keywords,
@@ -265,7 +470,8 @@ def format_mom_html(mom: dict) -> str:
         html += str(mom["sentiment"])
     return html
 
-# API routes
+# ==================== API Routes ====================
+
 @app.post("/process_summary")
 async def process_video_url(request: VideoURLRequest):
     video_file = f"video_{uuid.uuid4()}.mp4"
@@ -306,3 +512,7 @@ async def upload_video(file: UploadFile = File(...)):
                     os.remove(f)
                 except Exception:
                     pass
+
+@app.get("/")
+async def root():
+    return {"message": "SummarEase API is running"}
